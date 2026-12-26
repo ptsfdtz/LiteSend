@@ -59,6 +59,8 @@ h1 { margin: 0; color: #202124; font-size: 23px; font-weight: 650; }
 .chip.admitted, .status.success { color: #277047; background: #e5f3eb; }
 .chip.rejected, .status.failed { color: #a54e47; background: #f8e9e7; }
 .status.pending { color: #687078; background: #f0f1f3; }
+.batch-warning { padding: 12px 14px; border-bottom: 1px solid #f0d7ac; color: #784415; background: #fff8eb; font-size: 12px; line-height: 1.6; }
+.batch-warning ul { max-height: 96px; overflow-y: auto; margin: 4px 0 0; padding-left: 18px; overflow-wrap: anywhere; }
 .table-wrap { max-height: calc(100vh - 290px); min-height: 180px; overflow: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 11px; }
 th { position: sticky; top: 0; z-index: 1; padding: 9px 14px; border-bottom: 1px solid #e5e7ea; color: #858b92; background: #f7f8f9; text-align: left; font-size: 9px; font-weight: 500; }

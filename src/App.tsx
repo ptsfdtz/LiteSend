@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -23,12 +23,14 @@ import {
   saveSettings,
   sendEmails,
 } from "./tauri";
+import { deliveryTargets, finishAttempt, recordProgress } from "./delivery";
+import type { Attempt, DeliveryResult } from "./delivery";
 import type {
   BatchType,
+  ImportResult,
   MailSettings,
   Recipient,
   SendProgress,
-  SendSummary,
 } from "./types";
 
 const defaults: MailSettings = {
@@ -42,11 +44,21 @@ function outcomeLabel(outcome: Recipient["outcome"]) {
   return outcome === "admitted" ? "录取" : "未录取";
 }
 
+function deliveryStatus(needsReview: boolean, success?: boolean) {
+  if (needsReview) return <span className="status failed">待核对</span>;
+  if (success === undefined) return <span className="status pending">待发送</span>;
+  return success
+    ? <span className="status success">已发送</span>
+    : <span className="status failed">失败</span>;
+}
+
 export default function App() {
   const [batchType, setBatchType] = useState<BatchType>("interview");
   const [filePath, setFilePath] = useState("");
   const [recipients, setRecipients] = useState<Recipient[]>([]);
   const [skipped, setSkipped] = useState<number[]>([]);
+  const [issues, setIssues] = useState<ImportResult["issues"]>([]);
+  const [choosing, setChoosing] = useState(false);
   const [settings, setSettings] = useState<MailSettings>(defaults);
   const [password, setPassword] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -55,9 +67,20 @@ export default function App() {
     recipient: Recipient;
   } | null>(null);
   const [sending, setSending] = useState(false);
-  const [progress, setProgress] = useState<SendProgress[]>([]);
-  const [summary, setSummary] = useState<SendSummary | null>(null);
+  const previewVersion = useRef(0);
+  const active = useRef<Attempt | null>(null);
+  const [progress, setProgress] = useState(new Map<number, boolean>());
+  const [result, setResult] = useState<DeliveryResult | null>(null);
+  const targets = useMemo(
+    () => deliveryTargets(recipients, issues, result),
+    [recipients, issues, result],
+  );
   const [notice, setNotice] = useState("");
+  const busy = sending || choosing;
+  const issueRows = useMemo(
+    () => new Set(issues.flatMap((issue) => issue.rows)),
+    [issues],
+  );
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -71,7 +94,10 @@ export default function App() {
     let disposed = false;
     let cleanup: (() => void) | undefined;
     listen<SendProgress>("send-progress", (event) => {
-      setProgress((current) => [...current, event.payload]);
+      const attempt = active.current;
+      if (!disposed && attempt && recordProgress(attempt, event.payload)) {
+        setProgress(new Map(attempt.progress));
+      }
     }).then((unlisten) => {
       if (disposed) unlisten();
       else cleanup = unlisten;
@@ -82,10 +108,8 @@ export default function App() {
     };
   }, []);
 
-  const sent = progress.filter((item) => item.success).length;
-  const percent = recipients.length
-    ? Math.round((progress.length / recipients.length) * 100)
-    : 0;
+  const sent = [...progress.values()].filter(Boolean).length;
+  const percent = targets.length ? Math.round((progress.size / targets.length) * 100) : 0;
   const admissionCounts = useMemo(
     () => ({
       admitted: recipients.filter((r) => r.outcome === "admitted").length,
@@ -104,44 +128,65 @@ export default function App() {
         sendLabel: "发送结果通知",
       };
 
+  function clearPreview() {
+    previewVersion.current += 1;
+    setPreview(null);
+  }
+
   async function chooseFile() {
+    if (busy) return;
     if (!isTauri()) {
       setNotice("请在桌面应用中选择 Excel 文件");
       return;
     }
-    const selected = await open({
-      multiple: false,
-      filters: [{ name: "Excel 名单", extensions: ["xlsx", "xls"] }],
-    });
-    if (!selected) return;
-    setNotice("");
-    setSummary(null);
-    setProgress([]);
+    clearPreview();
+    setChoosing(true);
     try {
+      const selected = await open({
+        multiple: false,
+        filters: [{ name: "Excel 名单", extensions: ["xlsx", "xls"] }],
+      });
+      if (!selected) return;
+      setNotice("");
+      setResult(null);
+      setProgress(new Map());
       const result = await importRecipients(selected, batchType);
       setFilePath(selected);
       setRecipients(result.recipients);
       setSkipped(result.skippedRows);
+      setIssues(result.issues);
     } catch (error) {
       setNotice(String(error));
+      setResult(null);
       setRecipients([]);
+      setFilePath("");
+      setSkipped([]);
+      setIssues([]);
+    } finally {
+      setChoosing(false);
     }
   }
 
   function changeBatch(next: BatchType) {
+    if (busy || next === batchType) return;
+    clearPreview();
     setBatchType(next);
     setFilePath("");
     setRecipients([]);
     setSkipped([]);
-    setProgress([]);
-    setSummary(null);
+    setIssues([]);
+    setNotice("");
+    setProgress(new Map());
+    setResult(null);
   }
 
   async function showPreview(recipient: Recipient) {
+    const version = ++previewVersion.current;
     try {
-      setPreview({ html: await renderPreview(recipient), recipient });
+      const html = await renderPreview(recipient);
+      if (version === previewVersion.current) setPreview({ html, recipient });
     } catch (error) {
-      setNotice(String(error));
+      if (version === previewVersion.current) setNotice(String(error));
     }
   }
 
@@ -160,21 +205,29 @@ export default function App() {
   }
 
   async function startSending() {
+    if (busy || active.current || !targets.length) return;
     if (!recipients.length || !settings.username.trim() || !password) {
       setNotice("请先导入名单，并填写发件邮箱和授权码");
       if (!settings.username.trim()) setSettingsOpen(true);
       return;
     }
+    const attempt = { targets, progress: new Map<number, boolean>() };
+    active.current = attempt;
     setSending(true);
-    setProgress([]);
-    setSummary(null);
+    setProgress(new Map());
     setNotice("");
     try {
       await saveSettings(settings);
-      setSummary(await sendEmails({ recipients, settings, password }));
+      const summary = await sendEmails({ recipients: targets, settings, password });
+      setResult(finishAttempt(attempt, summary));
     } catch (error) {
+      if (attempt.progress.size || String(error).startsWith("发送任务异常终止")) {
+        setResult({ status: "unknown" });
+      }
       setNotice(String(error));
     } finally {
+      active.current = null;
+      setProgress(new Map());
       setSending(false);
     }
   }
@@ -194,6 +247,7 @@ export default function App() {
         <nav aria-label="主导航">
           <button
             className={`nav-item ${isInterview ? "active" : ""}`}
+            disabled={busy}
             onClick={() => changeBatch("interview")}
           >
             <ClipboardCheck size={18} />
@@ -201,6 +255,7 @@ export default function App() {
           </button>
           <button
             className={`nav-item ${!isInterview ? "active" : ""}`}
+            disabled={busy}
             onClick={() => changeBatch("admission")}
           >
             <FileCheck2 size={18} />
@@ -233,14 +288,14 @@ export default function App() {
               {recipients.length ? `名单预览 · ${recipients.length} 人` : "名单"}
             </h2>
             {recipients.length > 0 && (
-              <button className="secondary-button" onClick={chooseFile}>
+              <button className="secondary-button" onClick={chooseFile} disabled={busy}>
                 <FileSpreadsheet size={17} />
                 更换
               </button>
             )}
           </div>
           {!recipients.length ? (
-            <button className="drop-zone" onClick={chooseFile}>
+            <button className="drop-zone" onClick={chooseFile} disabled={busy}>
               <FileSpreadsheet size={24} />
               <strong>选择名单</strong>
             </button>
@@ -251,7 +306,10 @@ export default function App() {
                   <FileSpreadsheet size={19} />
                   <span>
                     <strong>{filePath.split(/[\\/]/).pop()}</strong>
-                    {skipped.length > 0 && <small>跳过 {skipped.length} 行</small>}
+                    <small title={skipped.length ? `第 ${skipped.join("、")} 行` : undefined}>
+                      首张工作表，包含隐藏行
+                      {skipped.length > 0 && ` · 跳过 ${skipped.length} 行空邮箱`}
+                    </small>
                   </span>
                 </div>
                 <div className="summary-chips">
@@ -267,6 +325,18 @@ export default function App() {
                   )}
                 </div>
               </div>
+              {issues.length > 0 && (
+                <div className="batch-warning" role="alert">
+                  <strong>
+                    {issueRows.size} 行需要核对。请修改 Excel 后点击“更换”重新导入。
+                  </strong>
+                  <ul>
+                    {issues.map(({ rows, reason }) => (
+                      <li key={`${rows[0]}-${reason}`}>第 {rows.join("、")} 行 · {reason}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               <div className="table-wrap">
                 <table>
                   <thead>
@@ -284,34 +354,30 @@ export default function App() {
                   </thead>
                   <tbody>
                     {recipients.map((recipient) => {
-                      const item = progress.find(
-                        (p) => p.email === recipient.email,
-                      );
+                      const invalid = issueRows.has(recipient.row) || result?.status === "unknown";
+                      let status = progress.get(recipient.row);
+                      if (status === undefined && result?.status === "complete") {
+                        if (!result.failedRows.has(recipient.row)) status = true;
+                        else if (!sending) status = false;
+                      }
                       return (
                         <tr key={`${recipient.row}-${recipient.email}`}>
                           <td>
                             <strong>{recipient.name}</strong>
+                            {issues.length > 0 && <small>第 {recipient.row} 行</small>}
                           </td>
                           <td>{recipient.email}</td>
                           <td>
-                            {recipient.department ||
-                              outcomeLabel(recipient.outcome)}
+                            {recipient.outcome === "admitted" && recipient.department
+                              ? recipient.department
+                              : outcomeLabel(recipient.outcome)}
                           </td>
-                          <td>
-                            <span
-                              className={`status ${item ? (item.success ? "success" : "failed") : "pending"}`}
-                            >
-                              {item
-                                ? item.success
-                                  ? "已发送"
-                                  : "失败"
-                                : "待发送"}
-                            </span>
-                          </td>
+                          <td>{deliveryStatus(invalid, status)}</td>
                           <td>
                             <button
                               className="icon-button"
                               title="预览邮件"
+                              disabled={choosing}
                               onClick={() => showPreview(recipient)}
                             >
                               <Eye size={17} />
@@ -343,17 +409,22 @@ export default function App() {
               <>
                 <LoaderCircle className="spin" size={18} />
                 <span>
-                  正在发送 {progress.length}/{recipients.length}
+                  正在发送 {progress.size}/{targets.length}
                   <small>成功 {sent} 封</small>
                 </span>
               </>
-            ) : summary ? (
+            ) : result?.status === "unknown" ? (
+              <span role="alert">
+                发送结果不完整
+                <small>核对后请重新导入</small>
+              </span>
+            ) : result ? (
               <>
                 <CheckCircle2 size={19} />
                 <span>
-                  本次发送完成
+                  名单发送结果
                   <small>
-                    成功 {summary.sent}，失败 {summary.failed}
+                    成功 {recipients.length - targets.length}，失败 {targets.length}
                   </small>
                 </span>
               </>
@@ -371,10 +442,13 @@ export default function App() {
           <button
             className="send-button"
             onClick={startSending}
-            disabled={sending || !recipients.length}
+            disabled={busy || !targets.length}
           >
             <Send size={18} />
-            {sending ? "发送中" : workspace.sendLabel}
+            {sending ? "发送中"
+              : result?.status === "unknown" ? "请核对名单"
+              : result ? (targets.length ? `重试失败项（${targets.length}）` : "全部已发送")
+              : workspace.sendLabel}
           </button>
         </section>
         {notice && (
@@ -472,8 +546,14 @@ export default function App() {
                 <h2>
                   {preview.recipient.name} · {preview.recipient.email}
                 </h2>
+                {issues.filter(({ rows }) => rows.includes(preview.recipient.row))
+                  .map(({ reason }) => (
+                    <small key={reason} className="status failed">
+                      第 {preview.recipient.row} 行 · {reason}
+                    </small>
+                  ))}
               </div>
-              <button className="icon-button" onClick={() => setPreview(null)}>
+              <button className="icon-button" onClick={clearPreview}>
                 <X size={18} />
               </button>
             </div>

@@ -12,6 +12,7 @@ export interface Recipient {
 export interface ImportResult {
   recipients: Recipient[];
   skippedRows: number[];
+  issues: { rows: number[]; reason: string }[];
 }
 
 export interface MailSettings {
@@ -39,4 +40,5 @@ export interface SendSummary {
   total: number;
   sent: number;
   failed: number;
+  failedRows?: number[];
 }
